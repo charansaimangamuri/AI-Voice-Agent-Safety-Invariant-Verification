@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-agent-audit"
+version = "1.0.0"
+description = "Rigorous validation and invariant verification framework for autonomous AI voice agents at 100k daily calls scale."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+voice-audit = "voice_audit.cli:main"

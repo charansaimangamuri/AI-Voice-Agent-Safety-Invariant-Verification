@@ -1,0 +1,2 @@
+# Zero external runtime dependencies required; standard library only for deterministic reproducibility.
+# Optional dev/test runner: unittest (built-in)
