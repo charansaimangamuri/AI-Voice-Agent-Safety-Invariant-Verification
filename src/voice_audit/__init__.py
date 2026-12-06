@@ -9,12 +9,13 @@ from .models import (
     Turn,
     Violation,
 )
-from .auditor import VoiceAgentAuditor
+from .auditor import LiveCallSession, VoiceAgentAuditor
 
 __all__ = [
     "AuditResult",
     "CallState",
     "CallTranscript",
+    "LiveCallSession",
     "Severity",
     "Speaker",
     "Turn",

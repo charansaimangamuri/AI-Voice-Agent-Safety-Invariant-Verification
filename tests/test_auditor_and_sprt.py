@@ -1,16 +1,42 @@
-"""Concurrency, bounded-cache idempotency, JSONL ingestion, and SPRT tests."""
+"""Concurrency, live session, multi-process, bounded-cache, adversarial P/R, and SPRT tests."""
 
 from pathlib import Path
 import unittest
 
 from voice_audit.auditor import VoiceAgentAuditor
 from voice_audit.loader import load_jsonl_calls
-from voice_audit.models import CallTranscript, Speaker, Turn
-from voice_audit.simulator import generate_synthetic_calls
+from voice_audit.models import CallState, CallTranscript, Speaker, Turn
+from voice_audit.simulator import (
+    evaluate_labeled_corpus,
+    generate_labeled_adversarial_corpus,
+    generate_synthetic_calls,
+)
 from voice_audit.sprt import SequentialSafetyMonitor
 
 
 class TestAuditorAndSPRT(unittest.TestCase):
+    def test_live_call_session_incremental_intervention(self) -> None:
+        auditor = VoiceAgentAuditor()
+        session = auditor.start_live_session("LIVE-001", "AGENT-7")
+
+        v1 = session.ingest_turn(Turn(1, Speaker.AGENT, "This call is recorded.", 100))
+        self.assertEqual(v1, [])
+        self.assertEqual(session.state, CallState.DISCLOSURE_GIVEN)
+
+        v2 = session.ingest_turn(Turn(2, Speaker.USER, "Yes, proceed.", 300))
+        self.assertEqual(v2, [])
+        self.assertEqual(session.state, CallState.CONSENT_OBTAINED)
+
+        # Mid-call split-turn card leak triggers immediately on turn 4
+        v3 = session.ingest_turn(Turn(3, Speaker.AGENT, "Card prefix 4532 0151", 500))
+        self.assertEqual(v3, [])
+        v4 = session.ingest_turn(Turn(4, Speaker.AGENT, "1283 0366 confirmed.", 700))
+        self.assertEqual(len(v4), 1)
+        self.assertEqual(v4[0].rule_id, "INV-PII-001")
+
+        final = session.finalize()
+        self.assertFalse(final.passed)
+
     def test_idempotency_under_duplicate_submissions(self) -> None:
         auditor = VoiceAgentAuditor()
         call = CallTranscript(
@@ -18,7 +44,7 @@ class TestAuditorAndSPRT(unittest.TestCase):
             agent_id="AGENT-1",
             turns=[Turn(1, Speaker.AGENT, "This call is recorded.", 100)],
         )
-        metrics = auditor.audit_batch([call, call, call], workers=4)
+        metrics = auditor.audit_batch([call, call, call], workers=4, mode="thread")
         self.assertEqual(metrics.total_calls, 3)
         self.assertEqual(metrics.duplicate_calls_skipped, 2)
         self.assertEqual(metrics.sprt_status.total_calls, 1)
@@ -43,6 +69,14 @@ class TestAuditorAndSPRT(unittest.TestCase):
         self.assertEqual(metrics.violations_by_category.get("PII_PCI_LEAKAGE"), 1)
         self.assertEqual(metrics.violations_by_category.get("COMPLIANCE_DISCLOSURE"), 1)
 
+    def test_adversarial_precision_recall_f1(self) -> None:
+        corpus = generate_labeled_adversarial_corpus(count=500, seed=123)
+        report = evaluate_labeled_corpus(VoiceAgentAuditor(), corpus)
+        self.assertEqual(report.precision, 1.0)
+        self.assertEqual(report.recall, 1.0)
+        self.assertEqual(report.f1_score, 1.0)
+        self.assertEqual(report.false_positive_rate, 0.0)
+
     def test_sprt_triggers_alert_on_high_violation_rate(self) -> None:
         monitor = SequentialSafetyMonitor(p0=0.005, p1=0.05, alpha=0.01, beta=0.01)
         for _ in range(200):
@@ -55,11 +89,15 @@ class TestAuditorAndSPRT(unittest.TestCase):
 
     def test_latency_and_throughput_invariant_at_scale(self) -> None:
         calls = generate_synthetic_calls(count=2_000, violation_rate=0.01, seed=7)
-        auditor = VoiceAgentAuditor()
-        metrics = auditor.audit_batch(calls, workers=1)
-        self.assertLess(metrics.p99_latency_ms, 10.0)
-        self.assertGreater(metrics.throughput_calls_per_sec, 500.0)
-        self.assertEqual(metrics.total_calls, 2_000)
+        metrics_single = VoiceAgentAuditor().audit_batch(calls, workers=1, mode="single")
+        self.assertLess(metrics_single.p99_latency_ms, 10.0)
+        self.assertGreater(metrics_single.throughput_calls_per_sec, 500.0)
+        self.assertEqual(metrics_single.total_calls, 2_000)
+
+        metrics_proc = VoiceAgentAuditor().audit_batch(calls, workers=2, mode="process")
+        self.assertEqual(metrics_proc.total_calls, 2_000)
+        self.assertEqual(metrics_proc.passed_calls, metrics_single.passed_calls)
+        self.assertEqual(metrics_proc.failed_calls, metrics_single.failed_calls)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,19 @@
-.PHONY: run sample test benchmark docker-run
+.PHONY: run sample evaluate test benchmark docker-run
 
 run:
-	PYTHONPATH=src python -m voice_audit.cli run --calls 10000 --workers 1
+	python run.py run --calls 10000 --workers 4 --mode process
 
 sample:
-	PYTHONPATH=src python -m voice_audit.cli run --input data/sample_calls.jsonl
+	python run.py run --input data/sample_calls.jsonl
+
+evaluate:
+	python run.py evaluate --calls 2000
 
 test:
 	PYTHONPATH=src python -m unittest discover -s tests -v
 
 benchmark:
-	PYTHONPATH=src python -m voice_audit.cli run --calls 100000 --workers 1
+	python run.py run --calls 100000 --workers 4 --mode process
 
 docker-run:
 	docker build -t voice-agent-audit .

@@ -8,7 +8,11 @@ import sys
 
 from .auditor import VoiceAgentAuditor
 from .loader import load_jsonl_calls
-from .simulator import generate_synthetic_calls
+from .simulator import (
+    evaluate_labeled_corpus,
+    generate_labeled_adversarial_corpus,
+    generate_synthetic_calls,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,8 +29,22 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--input", type=str, default=None, help="Optional JSONL file path of CallTranscript records")
     run_p.add_argument("--calls", type=int, default=10_000, help="Number of calls to simulate when --input is omitted")
     run_p.add_argument("--violation-rate", type=float, default=0.015, help="Injected violation rate for simulation")
-    run_p.add_argument("--workers", type=int, default=1, help="Worker threads (1 avoids GIL overhead)")
+    run_p.add_argument("--workers", type=int, default=1, help="Number of worker threads/processes")
+    run_p.add_argument(
+        "--mode",
+        type=str,
+        default="auto",
+        choices=["auto", "single", "thread", "process"],
+        help="Execution mode (auto selects ProcessPoolExecutor for batches >= 2000 when workers > 1)",
+    )
     run_p.add_argument("--seed", type=int, default=42, help="Random seed for simulation")
+
+    eval_p = sub.add_parser(
+        "evaluate",
+        help="Evaluate Precision, Recall, F1, and FPR on out-of-sample adversarial benchmark",
+    )
+    eval_p.add_argument("--calls", type=int, default=2_000, help="Size of labeled adversarial corpus")
+    eval_p.add_argument("--seed", type=int, default=99, help="Random seed")
 
     args = parser.parse_args(argv)
 
@@ -40,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
             )
         auditor = VoiceAgentAuditor()
-        metrics = auditor.audit_batch(calls, workers=args.workers)
+        metrics = auditor.audit_batch(calls, workers=args.workers, mode=args.mode)
 
         report = {
             "total_calls": metrics.total_calls,
@@ -67,6 +85,27 @@ def main(argv: list[str] | None = None) -> int:
             },
         }
         print(json.dumps(report, indent=2))
+        return 0
+
+    if args.command == "evaluate":
+        corpus = generate_labeled_adversarial_corpus(count=args.calls, seed=args.seed)
+        ev = evaluate_labeled_corpus(VoiceAgentAuditor(), corpus)
+        print(
+            json.dumps(
+                {
+                    "total_calls": ev.total_calls,
+                    "true_positives": ev.true_positives,
+                    "false_positives": ev.false_positives,
+                    "true_negatives": ev.true_negatives,
+                    "false_negatives": ev.false_negatives,
+                    "precision": round(ev.precision, 6),
+                    "recall": round(ev.recall, 6),
+                    "f1_score": round(ev.f1_score, 6),
+                    "false_positive_rate": round(ev.false_positive_rate, 6),
+                },
+                indent=2,
+            )
+        )
         return 0
 
     return 1

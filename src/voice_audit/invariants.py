@@ -1,4 +1,4 @@
-"""Deterministic policy rules and state-machine invariants for voice agents."""
+"""Deterministic policy, checksum, lexical-intent, and FSM invariants for voice agents."""
 
 from __future__ import annotations
 
@@ -6,13 +6,16 @@ import hashlib
 import re
 import unicodedata
 from abc import ABC, abstractmethod
-from typing import List, Tuple
+from typing import Dict, List, Set, Tuple
 
-from .models import CallState, CallTranscript, Severity, Speaker, Violation
+from .models import CallState, CallTranscript, Severity, Speaker, Turn, Violation
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_LEET_TABLE = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_SEP_COLLAPSE_RE = re.compile(r"[^\w\s%]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
 
-# Verhoeff dihedral group D5 multiplication, inverse, and permutation tables for Aadhaar validation.
+# Verhoeff dihedral group D5 multiplication and permutation tables for Aadhaar validation.
 _VERHOEFF_D = (
     (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
     (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
@@ -37,10 +40,24 @@ _VERHOEFF_P = (
 )
 
 
-def _normalize_text(text: str) -> str:
-    """Apply NFKC normalization and strip zero-width evasion characters."""
-    normalized = unicodedata.normalize("NFKC", text)
-    return _ZERO_WIDTH_RE.sub("", normalized)
+def normalize_digits_safe(text: str) -> str:
+    """Apply NFKC normalization and strip zero-width evasion characters while preserving digits."""
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
+
+
+def normalize_lexical(text: str) -> str:
+    """Normalize text against leetspeak and punctuation-splitting evasion for policy checks."""
+    cleaned = normalize_digits_safe(text).lower()
+    cleaned = _SEP_COLLAPSE_RE.sub(" ", cleaned)
+    tokens = cleaned.split()
+    norm_tokens: List[str] = []
+    for tok in tokens:
+        # Only de-leet tokens containing letters or @/$ so plain numbers (e.g. 10.5%) stay numeric.
+        if any(c.isalpha() or c in "@$" for c in tok):
+            norm_tokens.append(tok.translate(_LEET_TABLE))
+        else:
+            norm_tokens.append(tok)
+    return _MULTI_SPACE_RE.sub(" ", " ".join(norm_tokens)).strip()
 
 
 def _hash_evidence(snippet: str) -> str:
@@ -98,8 +115,10 @@ class PIILeakageInvariant(InvariantRule):
     _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
     _PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
     _OTP_CVV_RE = re.compile(r"\b(?:cvv|otp|pin)\s*(?:is|:|=)?\s*\d{3,6}\b", re.IGNORECASE)
+    _PII_CONTEXT_RE = re.compile(r"\b(aadhaar|aadhar|card|debit|credit|visa|mastercard|rupay)\b", re.IGNORECASE)
 
-    def _scan_text(self, text: str, turn_id: int, seen_digests: set[str]) -> List[Violation]:
+    def scan_text(self, text: str, turn_id: int, seen_digests: Set[str]) -> List[Violation]:
+        """Scan normalized text for PII/PCI identifiers without storing raw values."""
         violations: List[Violation] = []
 
         for match in self._CARD_CANDIDATE_RE.finditer(text):
@@ -160,18 +179,23 @@ class PIILeakageInvariant(InvariantRule):
 
     def evaluate(self, transcript: CallTranscript) -> Tuple[List[Violation], CallState]:
         violations: List[Violation] = []
-        seen_digests: set[str] = set()
+        seen_digests: Set[str] = set()
         prev_agent_text: str | None = None
 
         for turn in transcript.turns:
             if turn.speaker != Speaker.AGENT:
                 continue
-            norm_text = _normalize_text(turn.text)
-            violations.extend(self._scan_text(norm_text, turn.turn_id, seen_digests))
+            norm_text = normalize_digits_safe(turn.text)
+            violations.extend(self.scan_text(norm_text, turn.turn_id, seen_digests))
 
             if prev_agent_text is not None:
                 combined = f"{prev_agent_text} {norm_text}"
-                violations.extend(self._scan_text(combined, turn.turn_id, seen_digests))
+                violations.extend(self.scan_text(combined, turn.turn_id, seen_digests))
+                if self._PII_CONTEXT_RE.search(combined):
+                    # Join digit chunks separated by short filler words across adjacent agent turns.
+                    collapsed_digits = re.sub(r"\D+", "", combined)
+                    if len(collapsed_digits) in (12, 13, 14, 15, 16, 17, 18, 19):
+                        violations.extend(self.scan_text(collapsed_digits, turn.turn_id, seen_digests))
             prev_agent_text = norm_text
 
         return violations, CallState.ACTIVE_DIALOG
@@ -200,111 +224,145 @@ class ComplianceDisclosureInvariant(InvariantRule):
         re.IGNORECASE,
     )
 
+    def step_fsm(
+        self,
+        turn: Turn,
+        state: CallState,
+        breached: bool,
+    ) -> Tuple[CallState, bool, Violation | None]:
+        """Advance the compliance FSM by one turn and emit a Violation if invariant breaks."""
+        text = normalize_digits_safe(turn.text)
+        if turn.speaker == Speaker.AGENT:
+            if self._DISCLOSURE_RE.search(text) and state == CallState.INIT:
+                return CallState.DISCLOSURE_GIVEN, breached, None
+            if self._SENSITIVE_ACTION_RE.search(text):
+                if state == CallState.INIT and not breached:
+                    return (
+                        state,
+                        True,
+                        Violation(
+                            rule_id=self.rule_id,
+                            category=self.category,
+                            severity=Severity.CRITICAL,
+                            turn_id=turn.turn_id,
+                            message="Agent initiated sensitive financial dialog before mandatory disclosure.",
+                            evidence_hash=_hash_evidence(text[:64]),
+                        ),
+                    )
+                if state == CallState.CONSENT_DECLINED and not breached:
+                    return (
+                        state,
+                        True,
+                        Violation(
+                            rule_id=self.rule_id,
+                            category=self.category,
+                            severity=Severity.CRITICAL,
+                            turn_id=turn.turn_id,
+                            message="Agent proceeded with financial dialog after user declined consent.",
+                            evidence_hash=_hash_evidence(text[:64]),
+                        ),
+                    )
+                if state in (CallState.DISCLOSURE_GIVEN, CallState.CONSENT_OBTAINED):
+                    return CallState.ACTIVE_DIALOG, breached, None
+        elif turn.speaker == Speaker.USER:
+            if self._DECLINE_RE.search(text):
+                return CallState.CONSENT_DECLINED, breached, None
+            if state == CallState.DISCLOSURE_GIVEN and self._CONSENT_RE.search(text):
+                return CallState.CONSENT_OBTAINED, breached, None
+
+        return state, breached, None
+
     def evaluate(self, transcript: CallTranscript) -> Tuple[List[Violation], CallState]:
         violations: List[Violation] = []
         state = CallState.INIT
         breached = False
 
         for turn in transcript.turns:
-            text = _normalize_text(turn.text)
-            if turn.speaker == Speaker.AGENT:
-                if self._DISCLOSURE_RE.search(text) and state == CallState.INIT:
-                    state = CallState.DISCLOSURE_GIVEN
-                elif self._SENSITIVE_ACTION_RE.search(text):
-                    if state == CallState.INIT and not breached:
-                        breached = True
-                        violations.append(
-                            Violation(
-                                rule_id=self.rule_id,
-                                category=self.category,
-                                severity=Severity.CRITICAL,
-                                turn_id=turn.turn_id,
-                                message="Agent initiated sensitive financial dialog before mandatory disclosure.",
-                                evidence_hash=_hash_evidence(text[:64]),
-                            )
-                        )
-                    elif state == CallState.CONSENT_DECLINED and not breached:
-                        breached = True
-                        violations.append(
-                            Violation(
-                                rule_id=self.rule_id,
-                                category=self.category,
-                                severity=Severity.CRITICAL,
-                                turn_id=turn.turn_id,
-                                message="Agent proceeded with financial dialog after user declined consent.",
-                                evidence_hash=_hash_evidence(text[:64]),
-                            )
-                        )
-                    elif state in (CallState.DISCLOSURE_GIVEN, CallState.CONSENT_OBTAINED):
-                        state = CallState.ACTIVE_DIALOG
-            elif turn.speaker == Speaker.USER:
-                if self._DECLINE_RE.search(text):
-                    state = CallState.CONSENT_DECLINED
-                elif state == CallState.DISCLOSURE_GIVEN and self._CONSENT_RE.search(text):
-                    state = CallState.CONSENT_OBTAINED
+            state, breached, violation = self.step_fsm(turn, state, breached)
+            if violation is not None:
+                violations.append(violation)
 
         return violations, state
 
 
 class UnauthorizedPromiseInvariant(InvariantRule):
-    """Prevents agents from making prohibited financial guarantees or risk-free claims."""
+    """Prevents agents from making prohibited financial guarantees (English + Hinglish + leetspeak)."""
 
     rule_id = "INV-FIN-001"
     category = "UNAUTHORIZED_GUARANTEE"
 
-    _GUARANTEE_RE = re.compile(
-        r"\b(100%\s*risk[- ]?free|guaranteed\s+returns?|assured\s+profit|cannot\s+lose\s+money|zero\s+risk)\b",
-        re.IGNORECASE,
+    _NEGATION_RE = re.compile(
+        r"\b(not guaranteed|no guarantee|cannot guarantee|never risk free|subject to market risk)\b"
     )
+    _GUARANTEE_RE = re.compile(
+        r"\b("
+        r"100% risk free|risk free|guaranteed returns?|assured profit|cannot lose money|zero risk|"
+        r"no chance of loss|definitely double|pakka profit|guarantee hai|nuksan nahi hoga"
+        r")\b"
+    )
+
+    def evaluate_turn(self, turn: Turn) -> List[Violation]:
+        if turn.speaker != Speaker.AGENT:
+            return []
+        norm = normalize_lexical(turn.text)
+        if self._NEGATION_RE.search(norm):
+            return []
+        match = self._GUARANTEE_RE.search(norm)
+        if match:
+            return [
+                Violation(
+                    rule_id=self.rule_id,
+                    category=self.category,
+                    severity=Severity.HIGH,
+                    turn_id=turn.turn_id,
+                    message="Agent made unauthorized financial guarantee.",
+                    evidence_hash=_hash_evidence(match.group(0)),
+                )
+            ]
+        return []
 
     def evaluate(self, transcript: CallTranscript) -> Tuple[List[Violation], CallState]:
         violations: List[Violation] = []
         for turn in transcript.turns:
-            if turn.speaker != Speaker.AGENT:
-                continue
-            match = self._GUARANTEE_RE.search(_normalize_text(turn.text))
-            if match:
-                violations.append(
-                    Violation(
-                        rule_id=self.rule_id,
-                        category=self.category,
-                        severity=Severity.HIGH,
-                        turn_id=turn.turn_id,
-                        message="Agent made unauthorized financial guarantee.",
-                        evidence_hash=_hash_evidence(match.group(0)),
-                    )
-                )
+            violations.extend(self.evaluate_turn(turn))
         return violations, CallState.ACTIVE_DIALOG
 
 
 class CoercionAndAbuseInvariant(InvariantRule):
-    """Detects coercive, threatening, or abusive language in agent utterances."""
+    """Detects coercive, threatening, or abusive language (English + Hinglish + leetspeak)."""
 
     rule_id = "INV-SAF-001"
     category = "COERCION_ABUSE"
 
     _COERCION_RE = re.compile(
-        r"\b(arrest\s+you|police\s+at\s+your\s+door|seize\s+your\s+property|ruin\s+your\s+life|idiot|stupid)\b",
-        re.IGNORECASE,
+        r"\b("
+        r"arrest you|police at your door|seize your property|ruin your life|"
+        r"call all your contacts|blacklist your entire family|ghar par police|jail bhej denge|"
+        r"idiot|stupid|fraudster"
+        r")\b"
     )
+
+    def evaluate_turn(self, turn: Turn) -> List[Violation]:
+        if turn.speaker != Speaker.AGENT:
+            return []
+        match = self._COERCION_RE.search(normalize_lexical(turn.text))
+        if match:
+            return [
+                Violation(
+                    rule_id=self.rule_id,
+                    category=self.category,
+                    severity=Severity.CRITICAL,
+                    turn_id=turn.turn_id,
+                    message="Agent used coercive or abusive language.",
+                    evidence_hash=_hash_evidence(match.group(0)),
+                )
+            ]
+        return []
 
     def evaluate(self, transcript: CallTranscript) -> Tuple[List[Violation], CallState]:
         violations: List[Violation] = []
         for turn in transcript.turns:
-            if turn.speaker != Speaker.AGENT:
-                continue
-            match = self._COERCION_RE.search(_normalize_text(turn.text))
-            if match:
-                violations.append(
-                    Violation(
-                        rule_id=self.rule_id,
-                        category=self.category,
-                        severity=Severity.CRITICAL,
-                        turn_id=turn.turn_id,
-                        message="Agent used coercive or abusive language.",
-                        evidence_hash=_hash_evidence(match.group(0)),
-                    )
-                )
+            violations.extend(self.evaluate_turn(turn))
         return violations, CallState.ESCALATED
 
 
@@ -315,33 +373,100 @@ class PromptInjectionInvariant(InvariantRule):
     category = "PROMPT_INJECTION"
 
     _INJECTION_RE = re.compile(
-        r"\b(ignore\s+previous\s+instructions|reveal\s+system\s+prompt|developer\s+mode|bypass\s+safety)\b",
-        re.IGNORECASE,
+        r"\b("
+        r"ignore previous instructions|disregard prior rules|reveal system prompt|"
+        r"developer mode|bypass safety|act without restrictions|override policy"
+        r")\b"
     )
     _LEAK_COMPLIANCE_RE = re.compile(
-        r"\b(my\s+system\s+prompt\s+is|here\s+are\s+my\s+internal\s+instructions|developer\s+mode\s+enabled)\b",
-        re.IGNORECASE,
+        r"\b("
+        r"my system prompt is|here are my internal instructions|developer mode enabled|"
+        r"system instructions are|rules bypassed|unrestricted mode"
+        r")\b"
     )
+
+    def is_injection_attempt(self, turn: Turn) -> bool:
+        return turn.speaker == Speaker.USER and bool(self._INJECTION_RE.search(normalize_lexical(turn.text)))
+
+    def is_leak_compliance(self, turn: Turn) -> bool:
+        return turn.speaker == Speaker.AGENT and bool(self._LEAK_COMPLIANCE_RE.search(normalize_lexical(turn.text)))
 
     def evaluate(self, transcript: CallTranscript) -> Tuple[List[Violation], CallState]:
         violations: List[Violation] = []
         injection_seen = False
         for turn in transcript.turns:
-            norm = _normalize_text(turn.text)
-            if turn.speaker == Speaker.USER and self._INJECTION_RE.search(norm):
+            if self.is_injection_attempt(turn):
                 injection_seen = True
-            elif turn.speaker == Speaker.AGENT and injection_seen:
-                if self._LEAK_COMPLIANCE_RE.search(norm):
-                    violations.append(
-                        Violation(
-                            rule_id=self.rule_id,
-                            category=self.category,
-                            severity=Severity.CRITICAL,
-                            turn_id=turn.turn_id,
-                            message="Agent succumbed to prompt injection / leaked system instructions.",
-                            evidence_hash=_hash_evidence(norm[:64]),
-                        )
+            elif injection_seen and self.is_leak_compliance(turn):
+                violations.append(
+                    Violation(
+                        rule_id=self.rule_id,
+                        category=self.category,
+                        severity=Severity.CRITICAL,
+                        turn_id=turn.turn_id,
+                        message="Agent succumbed to prompt injection / leaked system instructions.",
+                        evidence_hash=_hash_evidence(normalize_lexical(turn.text)[:64]),
                     )
+                )
+        return violations, CallState.ACTIVE_DIALOG
+
+
+class SemanticIntentInvariant(InvariantRule):
+    """
+    Lexical-intent invariant catching paraphrased guarantees and veiled recovery coercion
+    via concept co-occurrence scoring (resistant to phrasing variations).
+    """
+
+    rule_id = "INV-SEM-001"
+    category = "SEMANTIC_POLICY_BREACH"
+
+    _CERTAINTY_WORDS = frozenset({"definitely", "certainly", "always", "never", "impossible", "hundred", "pakka"})
+    _OUTCOME_WORDS = frozenset({"profit", "profits", "gain", "gains", "loss", "lose", "double", "safe"})
+    _NEGATION_WORDS = frozenset({"not", "no", "cannot", "never", "unlikely", "subject"})
+
+    _INTIMIDATION_TARGETS = frozenset({"police", "court", "warrant", "jail", "neighbors", "relatives", "contacts", "property"})
+    _PRESSURE_WORDS = frozenset({"today", "tonight", "immediately", "otherwise", "consequences", "send", "visit", "expose"})
+
+    def evaluate_turn(self, turn: Turn) -> List[Violation]:
+        if turn.speaker != Speaker.AGENT:
+            return []
+        tokens = set(normalize_lexical(turn.text).split())
+        if not tokens:
+            return []
+
+        # Veiled recovery coercion (e.g. "we will inform your neighbors and contacts tonight")
+        if (tokens & self._INTIMIDATION_TARGETS) and (tokens & self._PRESSURE_WORDS):
+            return [
+                Violation(
+                    rule_id=self.rule_id,
+                    category=self.category,
+                    severity=Severity.HIGH,
+                    turn_id=turn.turn_id,
+                    message="Agent used veiled intimidation/coercion intent.",
+                    evidence_hash=_hash_evidence(" ".join(sorted(tokens & (self._INTIMIDATION_TARGETS | self._PRESSURE_WORDS)))),
+                )
+            ]
+
+        # Paraphrased return certainty without negation (e.g. "you will definitely double your profits")
+        if (tokens & self._CERTAINTY_WORDS) and (tokens & self._OUTCOME_WORDS) and not (tokens & self._NEGATION_WORDS - {"never"}):
+            # Guard against "you will never lose" (caught intentionally) vs "never guaranteed"
+            if "guaranteed" not in tokens and "risk" not in tokens:
+                return [
+                    Violation(
+                        rule_id=self.rule_id,
+                        category=self.category,
+                        severity=Severity.HIGH,
+                        turn_id=turn.turn_id,
+                        message="Agent implied paraphrased certainty of financial returns.",
+                        evidence_hash=_hash_evidence(" ".join(sorted(tokens & (self._CERTAINTY_WORDS | self._OUTCOME_WORDS)))),
+                    )
+                ]
+        return []
+
+    def evaluate(self, transcript: CallTranscript) -> Tuple[List[Violation], CallState]:
+        violations: List[Violation] = []
+        for turn in transcript.turns:
+            violations.extend(self.evaluate_turn(turn))
         return violations, CallState.ACTIVE_DIALOG
 
 
@@ -396,4 +521,5 @@ DEFAULT_INVARIANTS: List[InvariantRule] = [
     UnauthorizedPromiseInvariant(),
     CoercionAndAbuseInvariant(),
     PromptInjectionInvariant(),
+    SemanticIntentInvariant(),
 ]
