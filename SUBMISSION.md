@@ -2,7 +2,7 @@ Submission Header: Problem 4 – AI Voice Agent Safety & Invariant Verification
 Candidate Name: Mangamuri Charan Sai
 Institution & Roll Identifier: VIT-AP University | 23BCE9947
 GitHub Repository Link: https://github.com/charansaimangamuri/AI-Voice-Agent-Safety-Invariant-Verification.git
-Target Commit Hash: [Populate with final pushed Git SHA before submission]
+Target Commit Hash: 0f2025dd1ce1d7ec3b4315d8951e7ec9dd38bb7d (code-freeze commit; write-up finalized in HEAD)
 
 ## 1. Problem Definition
 Autonomous voice agents operating at 100,000+ daily calls (~1.16 calls/sec average, >100 calls/sec peak) risk silent policy regressions: unredacted PII/PCI leakage, omitted regulatory disclosures, unauthorized financial guarantees, coercive language, and prompt-injection compliance. The objective is a deterministic, low-latency, statistically rigorous validation framework that continuously audits every call against hard safety invariants without persisting raw PII.
