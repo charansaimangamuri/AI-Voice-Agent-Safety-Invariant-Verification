@@ -56,8 +56,9 @@ class TestAuditorAndSPRT(unittest.TestCase):
     def test_latency_and_throughput_invariant_at_scale(self) -> None:
         calls = generate_synthetic_calls(count=2_000, violation_rate=0.01, seed=7)
         auditor = VoiceAgentAuditor()
-        metrics = auditor.audit_batch(calls, workers=4)
-        self.assertLess(metrics.p99_latency_ms, 50.0)
+        metrics = auditor.audit_batch(calls, workers=1)
+        self.assertLess(metrics.p99_latency_ms, 10.0)
+        self.assertGreater(metrics.throughput_calls_per_sec, 500.0)
         self.assertEqual(metrics.total_calls, 2_000)
 
 
